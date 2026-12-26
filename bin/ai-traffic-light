@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Control and query the AI Traffic Light Quickshell widget.
+
+The widget is a standalone Quickshell configuration (`ai-traffic-light`) that
+shows one floating traffic light for OpenCode's working / waiting / ready state.
+This CLI launches it, controls it over Quickshell IPC, and edits the shared
+settings file when the widget is not running.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+VERSION = "1.0.0"
+IPC_TARGET = "aiTrafficLight"
+QS_CONFIG_NAME = "ai-traffic-light"
+
+CONFIG_DEFAULTS: dict[str, Any] = {
+    "size": "large",
+    "motion": "full",
+    "brightness": 1.0,
+    "alwaysOnTop": True,
+    "autostart": True,
+}
+
+STATE_DEFAULTS: dict[str, Any] = {"version": 1, "monitors": {}}
+
+
+class CliError(Exception):
+    """A user-facing error."""
+
+
+# --------------------------------------------------------------------- paths ---
+
+
+def home_dir() -> Path:
+    return Path(os.environ.get("HOME") or str(Path.home()))
+
+
+def config_path() -> Path:
+    override = os.environ.get("AI_TRAFFIC_LIGHT_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    return home_dir() / ".config" / "ai-traffic-light" / "config.json"
+
+
+def state_path() -> Path:
+    override = os.environ.get("AI_TRAFFIC_LIGHT_STATE")
+    if override:
+        return Path(override).expanduser()
+    return home_dir() / ".local" / "state" / "ai-traffic-light" / "state.json"
+
+
+def qs_path_override() -> str | None:
+    value = os.environ.get("AI_TRAFFIC_LIGHT_QS_PATH", "").strip()
+    return value or None
+
+
+# ------------------------------------------------------------------- config ---
+
+
+def _atomic_write_json(path: Path, payload: Any, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_config(*, create_if_missing: bool = True, strict: bool = True) -> dict[str, Any]:
+    path = config_path()
+    if not path.exists():
+        if create_if_missing:
+            write_config(dict(CONFIG_DEFAULTS))
+        return dict(CONFIG_DEFAULTS)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        if strict:
+            raise CliError(f"{path} is not valid JSON: {error}") from error
+        return dict(CONFIG_DEFAULTS)
+    if not isinstance(raw, dict):
+        if strict:
+            raise CliError(f"{path} must contain a JSON object")
+        return dict(CONFIG_DEFAULTS)
+    config = dict(CONFIG_DEFAULTS)
+    config.update({key: raw.get(key, value) for key, value in CONFIG_DEFAULTS.items()})
+    # Normalise the fields the widget cares about, matching its QML sanitizers.
+    config["size"] = "compact" if config.get("size") == "compact" else "large"
+    config["motion"] = config.get("motion") if config.get("motion") in ("full", "reduced", "off") else "full"
+    try:
+        brightness = float(config.get("brightness", 1.0))
+    except (TypeError, ValueError):
+        brightness = 1.0
+    if brightness != brightness:  # NaN
+        brightness = 1.0
+    config["brightness"] = round(max(0.5, min(1.0, brightness)), 2)
+    config["alwaysOnTop"] = config.get("alwaysOnTop") if isinstance(config.get("alwaysOnTop"), bool) else True
+    config["autostart"] = config.get("autostart") if isinstance(config.get("autostart"), bool) else True
+    return {key: config[key] for key in CONFIG_DEFAULTS}
+
+
+def write_config(config: dict[str, Any]) -> None:
+    payload = {key: config.get(key, value) for key, value in CONFIG_DEFAULTS.items()}
+    _atomic_write_json(config_path(), payload)
+
+
+def ensure_runtime_files() -> None:
+    """Create the config/state files the widget expects before first launch."""
+    config_file = config_path()
+    if not config_file.exists():
+        write_config(dict(CONFIG_DEFAULTS))
+    state_file = state_path()
+    if not state_file.exists():
+        _atomic_write_json(state_file, STATE_DEFAULTS)
+
+
+# ---------------------------------------------------------------------- IPC ---
+
+
+def qs_base_command() -> list[str]:
+    qs_bin = shutil.which("qs")
+    if not qs_bin:
+        raise CliError("Quickshell CLI (`qs`) was not found in PATH.")
+    override = qs_path_override()
+    if override:
+        return [qs_bin, "-p", override]
+    return [qs_bin, "-c", QS_CONFIG_NAME]
+
+
+def ipc_call(function: str, *args: str, timeout: float = 3.0) -> tuple[bool, str]:
+    command = qs_base_command() + ["ipc", "call", IPC_TARGET, function, *args]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "IPC call timed out"
+    except OSError as error:
+        return False, str(error)
+    output = (completed.stdout or "").strip()
+    error = (completed.stderr or "").strip()
+    if completed.returncode != 0:
+        return False, error or output or f"IPC exited with status {completed.returncode}"
+    if output.startswith("Could not find") or output.startswith("No running instance"):
+        return False, output
+    return True, output
+
+
+def is_running() -> bool:
+    ok, output = ipc_call("ping", timeout=2.0)
+    return ok and output == "pong"
+
+
+def read_status(timeout: float = 3.0) -> dict[str, Any]:
+    ok, output = ipc_call("status", timeout=timeout)
+    if not ok:
+        raise CliError(f"AI Traffic Light is not reachable over IPC: {output}")
+    try:
+        data = json.loads(output)
+    except ValueError as error:
+        raise CliError(f"Unexpected status reply from widget: {output[:160]}") from error
+    if not isinstance(data, dict):
+        raise CliError("Unexpected status reply from widget (not an object).")
+    return data
+
+
+# ------------------------------------------------------------------ actions ---
+
+
+def bool_word(value: bool) -> str:
+    return "on" if value else "off"
+
+
+def bool_ipc(value: bool) -> str:
+    return "true" if value else "false"
+
+
+def parse_switch(value: str) -> bool:
+    lowered = value.strip().lower()
+    if lowered in ("on", "true", "1", "yes"):
+        return True
+    if lowered in ("off", "false", "0", "no"):
+        return False
+    raise CliError(f"Expected on or off, got: {value}")
+
+
+def launch_widget(wait_seconds: float = 6.0) -> bool:
+    """Start the Quickshell widget. Returns False when it was already running."""
+    if is_running():
+        return False
+    ensure_runtime_files()
+    command = qs_base_command() + ["-n", "-d"]
+    try:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        # `qs -d` can keep a pipe open briefly; treat it as launched and poll IPC.
+        completed = None
+    except OSError as error:
+        raise CliError(f"Could not launch Quickshell: {error}") from error
+    if completed is not None and completed.returncode != 0:
+        detail = (completed.stderr or "").strip()
+        raise CliError(f"Quickshell failed to start{f': {detail}' if detail else '.'}")
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        if is_running():
+            return True
+        time.sleep(0.12)
+    raise CliError(
+        "Quickshell did not become ready in time. Try running it in the foreground to see errors: "
+        + " ".join(qs_base_command())
+    )
+
+
+def cmd_start(_args: argparse.Namespace) -> int:
+    started = launch_widget()
+    if started:
+        print("AI Traffic Light started.")
+    else:
+        print("AI Traffic Light is already running.")
+    return 0
+
+
+def cmd_autostart_run(_args: argparse.Namespace) -> int:
+    config = read_config(create_if_missing=False, strict=False)
+    if not config.get("autostart", True):
+        return 0
+    try:
+        launch_widget()
+    except CliError as error:
+        print(f"AI Traffic Light autostart failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_quit(_args: argparse.Namespace) -> int:
+    if not is_running():
+        print("AI Traffic Light is not running.")
+        return 0
+    pid: int | None = None
+    try:
+        status = read_status()
+        raw_pid = status.get("pid")
+        if isinstance(raw_pid, int) and raw_pid > 1:
+            pid = raw_pid
+    except CliError:
+        pass
+
+    ok, _output = ipc_call("quit", timeout=2.0)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not is_running():
+            print("AI Traffic Light stopped.")
+            return 0
+        time.sleep(0.1)
+
+    # Last-resort cleanup if the IPC reply was lost while the process is stuck.
+    if pid is not None:
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            cmdline = ""
+        if "quickshell" in cmdline:
+            for sig, wait_s in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 1.0)):
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + wait_s
+                while time.monotonic() < deadline:
+                    if not is_running():
+                        print("AI Traffic Light stopped.")
+                        return 0
+                    time.sleep(0.1)
+    if ok:
+        raise CliError("Sent quit to AI Traffic Light, but it is still running.")
+    raise CliError("AI Traffic Light did not stop.")
+
+
+def cmd_restart(_args: argparse.Namespace) -> int:
+    if is_running():
+        cmd_quit(argparse.Namespace())
+    cmd_start(argparse.Namespace())
+    return 0
+
+
+def cmd_show(_args: argparse.Namespace) -> int:
+    if not is_running():
+        launch_widget()
+        print("AI Traffic Light started.")
+        return 0
+    ok, output = ipc_call("show")
+    if not ok:
+        raise CliError(f"Could not show AI Traffic Light: {output}")
+    print("AI Traffic Light shown.")
+    return 0
+
+
+def cmd_hide(_args: argparse.Namespace) -> int:
+    if not is_running():
+        print("AI Traffic Light is not running.")
+        return 0
+    ok, output = ipc_call("hide")
+    if not ok:
+        raise CliError(f"Could not hide AI Traffic Light: {output}")
+    print("AI Traffic Light hidden. Use `ai-traffic-light show` or SUPER + ALT + T to bring it back.")
+    return 0
+
+
+def cmd_toggle(_args: argparse.Namespace) -> int:
+    if not is_running():
+        launch_widget()
+        print("AI Traffic Light started.")
+        return 0
+    ok, output = ipc_call("toggle")
+    if not ok:
+        raise CliError(f"Could not toggle AI Traffic Light: {output}")
+    if output == "hidden":
+        print("AI Traffic Light hidden.")
+    else:
+        print("AI Traffic Light shown.")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if not is_running():
+        if args.json:
+            print(json.dumps({"running": False}, separators=(",", ":")))
+        else:
+            print("AI Traffic Light is not running.")
+        return 1
+    status = read_status()
+    if args.json:
+        print(json.dumps(status, indent=2, ensure_ascii=False))
+        return 0
+
+    state = str(status.get("status") or status.get("state") or "unknown").upper()
+    visibility = "hidden" if status.get("hidden") else "shown"
+    screen = status.get("screen") or {}
+    position = status.get("position") or {}
+    adapter = status.get("adapter") or {}
+    sessions = status.get("sessions") or {}
+    pending = status.get("pending") or {}
+    settings = status.get("config") or {}
+    brightness = settings.get("brightness", 1.0)
+    try:
+        brightness_text = f"{round(float(brightness) * 100)}%"
+    except (TypeError, ValueError):
+        brightness_text = "100%"
+
+    print(f"AI Traffic Light: {visibility} ({state})")
+    print(
+        "  Monitor:  "
+        f"{status.get('monitor', '?')} "
+        f"{screen.get('width', '?')}x{screen.get('height', '?')} logical, "
+        f"position {position.get('x', '?')},{position.get('y', '?')} "
+        f"({position.get('width', '?')}x{position.get('height', '?')}, {status.get('size', '?')})"
+    )
+    if adapter.get("online"):
+        print(
+            "  Adapter:  online"
+            f" (OpenCode {adapter.get('appVersion') or '?'}, plugin {adapter.get('pluginVersion') or '?'},"
+            f" seq {adapter.get('seq', '?')})"
+        )
+    else:
+        print(f"  Adapter:  offline ({adapter.get('socket', '?')})")
+    print(f"  Message:  {status.get('message', '')}")
+    print(
+        "  Sessions: "
+        f"{sessions.get('total', 0)} total, {sessions.get('working', 0)} working, "
+        f"{sessions.get('waiting', 0)} waiting; pending: "
+        f"{pending.get('permissions', 0)} permissions, {pending.get('forms', 0)} questions"
+    )
+    print(
+        "  Settings: "
+        f"size={settings.get('size', '?')} motion={settings.get('motion', '?')} "
+        f"brightness={brightness_text} alwaysOnTop={bool_word(bool(settings.get('alwaysOnTop')))} "
+        f"autostart={bool_word(bool(settings.get('autostart')))}"
+    )
+    print(
+        "  Menu:     "
+        f"{'open' if status.get('menuOpen') else 'closed'}; "
+        f"tooltip {'visible' if status.get('tooltipVisible') else 'hidden'}"
+    )
+    return 0
+
+
+def _set_via_ipc_or_config(ipc_function: str, config_key: str, value: Any) -> str:
+    """Apply a setting through the running widget, or atomically to config.json."""
+    if is_running():
+        ipc_value = bool_ipc(value) if isinstance(value, bool) else str(value)
+        ok, output = ipc_call(ipc_function, ipc_value)
+        if not ok or output.strip().lower() != "true":
+            raise CliError(f"Widget rejected {config_key}={value!r}: {output or 'no reply'}")
+        return "widget"
+    config = read_config()
+    config[config_key] = value
+    write_config(config)
+    return "config"
+
+
+def cmd_autostart(args: argparse.Namespace) -> int:
+    action = args.action
+    if action == "status":
+        try:
+            value = bool(read_status().get("config", {}).get("autostart", True))
+        except CliError:
+            value = bool(read_config(create_if_missing=False, strict=False).get("autostart", True))
+        print(bool_word(value))
+        return 0
+    enabled = action == "on"
+    _set_via_ipc_or_config("setAutostart", "autostart", enabled)
+    print(f"Start at login: {bool_word(enabled)}.")
+    return 0
+
+
+def cmd_always_on_top(args: argparse.Namespace) -> int:
+    action = args.action
+    if action == "status":
+        try:
+            value = bool(read_status().get("config", {}).get("alwaysOnTop", True))
+        except CliError:
+            value = bool(read_config(create_if_missing=False, strict=False).get("alwaysOnTop", True))
+        print(bool_word(value))
+        return 0
+    enabled = action == "on"
+    _set_via_ipc_or_config("setAlwaysOnTop", "alwaysOnTop", enabled)
+    print(f"Always on top: {bool_word(enabled)}.")
+    return 0
+
+
+def cmd_size(args: argparse.Namespace) -> int:
+    if args.value not in ("compact", "large"):
+        raise CliError("Size must be `compact` or `large`.")
+    _set_via_ipc_or_config("setSize", "size", args.value)
+    print(f"Size: {args.value}.")
+    return 0
+
+
+def cmd_motion(args: argparse.Namespace) -> int:
+    if args.value not in ("full", "reduced", "off"):
+        raise CliError("Motion must be `full`, `reduced`, or `off`.")
+    _set_via_ipc_or_config("setMotion", "motion", args.value)
+    print(f"Motion: {args.value}.")
+    return 0
+
+
+def parse_brightness(value: str) -> float:
+    text = value.strip()
+    try:
+        if text.endswith("%"):
+            number = float(text[:-1]) / 100.0
+        else:
+            number = float(text)
+            if number > 1.0:
+                number /= 100.0
+    except ValueError as error:
+        raise CliError(f"Brightness must be between 50% and 100% (or 0.5-1.0), got: {value}") from error
+    if not (0.5 <= number <= 1.0):
+        raise CliError("Brightness must be between 50% and 100% (or 0.5-1.0).")
+    return round(number, 2)
+
+
+def cmd_brightness(args: argparse.Namespace) -> int:
+    value = parse_brightness(args.value)
+    _set_via_ipc_or_config("setBrightness", "brightness", value)
+    print(f"Brightness: {round(value * 100)}%.")
+    return 0
+
+
+# --------------------------------------------------------------------- main ---
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ai-traffic-light",
+        description="Control the floating AI Traffic Light widget for OpenCode.",
+    )
+    parser.add_argument("--version", action="version", version=f"ai-traffic-light {VERSION}")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    sub.add_parser("start", help="Start the widget (detached).").set_defaults(func=cmd_start)
+    sub.add_parser("toggle", help="Hide the widget if shown, show it if hidden (starts it if stopped).").set_defaults(func=cmd_toggle)
+    sub.add_parser("show", help="Show the widget (starts it if stopped).").set_defaults(func=cmd_show)
+    sub.add_parser("hide", help="Hide the widget temporarily; it keeps running.").set_defaults(func=cmd_hide)
+    sub.add_parser("restart", help="Stop and start the widget.").set_defaults(func=cmd_restart)
+    sub.add_parser("quit", help="Stop the widget.").set_defaults(func=cmd_quit)
+
+    status = sub.add_parser("status", help="Show widget/adapter status.")
+    status.add_argument("--json", action="store_true", help="Print the full widget status as JSON.")
+    status.set_defaults(func=cmd_status)
+
+    autostart = sub.add_parser("autostart", help="Enable, disable, or query launch at login.")
+    autostart.add_argument("action", choices=("on", "off", "status"))
+    autostart.set_defaults(func=cmd_autostart)
+
+    top = sub.add_parser("always-on-top", help="Enable, disable, or query the overlay layer.")
+    top.add_argument("action", choices=("on", "off", "status"))
+    top.set_defaults(func=cmd_always_on_top)
+
+    size = sub.add_parser("size", help="Set widget size.")
+    size.add_argument("value", choices=("compact", "large"))
+    size.set_defaults(func=cmd_size)
+
+    motion = sub.add_parser("motion", help="Set animation mode.")
+    motion.add_argument("value", choices=("full", "reduced", "off"))
+    motion.set_defaults(func=cmd_motion)
+
+    brightness = sub.add_parser("brightness", help="Set brightness (0.5-1.0 or 50%%-100%%).")
+    brightness.add_argument("value")
+    brightness.set_defaults(func=cmd_brightness)
+
+    sub.add_parser("autostart-run", help=argparse.SUPPRESS).set_defaults(func=cmd_autostart_run)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    if not args_list:
+        args_list = ["start"]
+    args = parser.parse_args(args_list)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 0
+    try:
+        return int(args.func(args))
+    except CliError as error:
+        print(f"ai-traffic-light: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
